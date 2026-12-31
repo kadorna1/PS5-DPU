@@ -10,6 +10,14 @@ sdl_revision="ee4c47dc0d617b3bc8f35108f9956baf228a1322"
 sdl_source="${PS5_SDL_SOURCE:-${project_root}/build/sdl-source}"
 sdl_build="${PS5_SDL_BUILD:-${project_root}/build/sdl-build}"
 
+if [[ -n "${LLVM_CONFIG:-}" ]]; then
+    llvm_config_path="$(readlink -f "$(command -v "${LLVM_CONFIG}")")"
+    if [[ "$(basename "${llvm_config_path}")" == launcher &&
+          -x "$(dirname "${llvm_config_path}")/bin/llvm-config" ]]; then
+        llvm_config_path="$(dirname "${llvm_config_path}")/bin/llvm-config"
+    fi
+    export LLVM_CONFIG="${llvm_config_path}"
+fi
 llvm_bin_dir="$("${sdk_dir}/bin/prospero-llvm-config" --bindir)"
 llvm_lib_dir="$(dirname "${llvm_bin_dir}")/lib"
 export LD_LIBRARY_PATH="${llvm_lib_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
