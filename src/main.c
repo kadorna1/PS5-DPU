@@ -8,8 +8,8 @@
 enum { W=1600,H=900,CARD_COUNT=5 };
 static const char *labels[CARD_COUNT]={"BACKUP","READ","VERIFY","RESTORE","QUIT"};
 static const char *descriptions[CARD_COUNT][2]={
-    {"SAVE FILES", "TO STORAGE"}, {"VIEW LATEST", "ARCHIVE"}, {"CHECK ARCHIVE", "HASHES"},
-    {"COPY FILES", "TO CONSOLE"}, {"CLOSE", "PS5-DPU"}
+    {"SAVE FILES", "AND SFLASH"}, {"VIEW LATEST", "ARCHIVE"}, {"CHECK FILES", "AND SFLASH"},
+    {"SYSREG FILES", "ONLY"}, {"CLOSE", "PS5-DPU"}
 };
 typedef struct { SDL_Window *window; SDL_Renderer *renderer; SDL_Texture *font; int selected; int running; int armed; int armed_action; int verbose; Uint32 arm_until; Uint32 next_scan; Uint32 last_activation; char status[384]; char files[384]; int status_error; DpuArchive archive; DpuDevice devices[DPU_DEVICE_COUNT]; DpuFirmware firmware; } App;
 

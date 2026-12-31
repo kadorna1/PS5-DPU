@@ -2,6 +2,7 @@
 #include "sha256.h"
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -23,8 +24,14 @@
 #ifndef DPU_MNT_ROOT
 #define DPU_MNT_ROOT "/mnt"
 #endif
+#ifndef DPU_SFLASH_DEVICE
+#define DPU_SFLASH_DEVICE "/dev/sflash0"
+#endif
 
 #define MAX_FILE_SIZE (64u * 1024u * 1024u)
+#define SFLASH_SIZE (2u * 1024u * 1024u)
+#define SFLASH_A "sflash0-a.bin"
+#define SFLASH_B "sflash0-b.bin"
 static int selected_storage=0;
 static int path(char *out,size_t cap,const char *base,const char *name);
 static const char *mount_for(int index){
@@ -121,6 +128,63 @@ static int add_copy(DpuArchive *a,const char *source,const char *name,char *deta
     if(copy_file(source,dest,&e->size,e->sha256)!=0){msg(detail,cap,"Could not copy %s: %s",name,strerror(errno));return -1;}
     snprintf(e->name,sizeof(e->name),"%s",name); a->count++;return 0;
 }
+/* Each pass opens the device afresh. Never request write access to SFlash. */
+static int sflash_read_copy(const char *dest,uint64_t *size,char hash[65]){
+    int flags=O_RDONLY;
+#ifdef O_NOFOLLOW
+    flags|=O_NOFOLLOW;
+#endif
+    int fd=open(DPU_SFLASH_DEVICE,flags);if(fd<0)return -1;
+    struct stat st;
+    if(fstat(fd,&st)!=0){close(fd);return -1;}
+#ifdef __PROSPERO__
+    if(!S_ISCHR(st.st_mode)&&!S_ISBLK(st.st_mode)){close(fd);errno=EINVAL;return -1;}
+#else
+    if(!S_ISCHR(st.st_mode)&&!S_ISBLK(st.st_mode)&&!S_ISREG(st.st_mode)){close(fd);errno=EINVAL;return -1;}
+#endif
+    FILE *out=fopen(dest,"wb");if(!out){close(fd);return -1;}
+    DpuSha256 sha;dpu_sha256_init(&sha);uint8_t buf[8192];uint64_t total=0;int ok=1;
+    while(total<SFLASH_SIZE){
+        size_t want=SFLASH_SIZE-total<sizeof(buf)?(size_t)(SFLASH_SIZE-total):sizeof(buf);
+        ssize_t n=read(fd,buf,want);
+        if(n<0&&errno==EINTR)continue;
+        if(n<=0){ok=0;break;}
+        if(fwrite(buf,1,(size_t)n,out)!=(size_t)n){ok=0;break;}
+        dpu_sha256_update(&sha,buf,(size_t)n);total+=(uint64_t)n;
+    }
+    if(ok){
+        uint8_t extra;
+        ssize_t n;
+        do { n=read(fd,&extra,1); } while(n<0&&errno==EINTR);
+        if(n!=0)ok=0; /* Reject a truncated capture of a larger device. */
+    }
+    if(fflush(out)!=0)ok=0;
+    if(fsync(fileno(out))!=0&&errno!=EINVAL&&errno!=ENOTSUP)ok=0;
+    if(fclose(out)!=0)ok=0;
+    if(close(fd)!=0)ok=0;
+    if(!ok){unlink(dest);return -1;}
+    dpu_sha256_final(&sha,hash);*size=total;return 0;
+}
+static int add_sflash_copies(DpuArchive *a,char *detail,size_t cap){
+    char first[384],second[384],hash[65];uint64_t size;
+    if(path(first,sizeof(first),a->folder,SFLASH_A)||path(second,sizeof(second),a->folder,SFLASH_B)){
+        msg(detail,cap,"SFlash archive path too long.");return -1;
+    }
+    const char *names[]={SFLASH_A,SFLASH_B};const char *paths[]={first,second};
+    for(int i=0;i<2;i++){
+        if(a->count>=DPU_MAX_FILES||sflash_read_copy(paths[i],&size,hash)!=0){
+            msg(detail,cap,"SFlash read %d failed; incomplete archive will be ignored.",i+1);return -1;
+        }
+        DpuEntry *e=&a->files[a->count++];snprintf(e->name,sizeof(e->name),"%s",names[i]);e->size=size;snprintf(e->sha256,sizeof(e->sha256),"%s",hash);
+        if(file_digest(paths[i],&size,hash)!=0||size!=e->size||strcmp(hash,e->sha256)!=0){
+            msg(detail,cap,"SFlash saved copy %d failed read-back verification.",i+1);return -1;
+        }
+    }
+    if(strcmp(a->files[a->count-2].sha256,a->files[a->count-1].sha256)!=0){
+        msg(detail,cap,"Independent SFlash reads differ; incomplete archive will be ignored.");return -1;
+    }
+    return 0;
+}
 static int write_manifest(const DpuArchive *a,char *detail,size_t cap){
     char tmp[384],dest[384];
     if(path(tmp,sizeof(tmp),a->folder,"manifest.tmp")||path(dest,sizeof(dest),a->folder,"manifest.txt"))return -1;
@@ -166,8 +230,18 @@ int dpu_backup(DpuArchive *a,char *detail,size_t cap){
         if(path(source,sizeof(source),DPU_DATA_DIR,optional[i]))continue;
         if(regular_file(source)&&add_copy(a,source,optional[i],detail,cap))return -1;
     }
+    int sflash=0,failed=0;int fd=open(DPU_SFLASH_DEVICE,O_RDONLY);
+    if(fd>=0){
+        close(fd);int before=a->count;
+        if(add_sflash_copies(a,detail,cap)==0)sflash=1;
+        else{
+            char first[384],second[384];failed=1;a->count=before;
+            if(!path(first,sizeof(first),a->folder,SFLASH_A))unlink(first);
+            if(!path(second,sizeof(second),a->folder,SFLASH_B))unlink(second);
+        }
+    }
     if(write_manifest(a,detail,cap))return -1;
-    msg(detail,cap,"Saved %d file%s to %s. Keep this archive private.",a->count,a->count==1?"":"s",mount_for(selected_storage));return 0;
+    msg(detail,cap,"Saved %d files to %s. SFlash: %s. Keep archive private.",a->count,mount_for(selected_storage),sflash?"two verified reads":failed?"read failed; skipped":"unavailable; skipped");return 0;
 }
 static int parse_archive(DpuArchive *a,char *detail,size_t cap){
     char manifest[384];if(path(manifest,sizeof(manifest),a->folder,"manifest.txt"))return -1;
@@ -178,13 +252,20 @@ static int parse_archive(DpuArchive *a,char *detail,size_t cap){
         if(a->count>=DPU_MAX_FILES){fclose(f);msg(detail,cap,"Backup has too many files.");return -1;}
         char name[DPU_MAX_NAME],hash[65],extra;uint64_t size;
         if(sscanf(line,"%95[^\t]\t%" SCNu64 "\t%64[0-9a-f]%c",name,&size,hash,&extra)!=4||extra!='\n'||!valid_name(name)||strlen(hash)!=64){fclose(f);msg(detail,cap,"Malformed manifest.");return -1;}
-        if(!is_sysreg(name)&&strcmp(name,"ddd_dump_nonce.bin")&&strcmp(name,"ddd_dump_cert.bin")){fclose(f);msg(detail,cap,"Unexpected backup file.");return -1;}
+        if(!is_sysreg(name)&&strcmp(name,"ddd_dump_nonce.bin")&&strcmp(name,"ddd_dump_cert.bin")&&strcmp(name,SFLASH_A)&&strcmp(name,SFLASH_B)){fclose(f);msg(detail,cap,"Unexpected backup file.");return -1;}
         for(int i=0;i<a->count;i++)if(strcmp(a->files[i].name,name)==0){fclose(f);msg(detail,cap,"Duplicate manifest entry.");return -1;}
         DpuEntry *e=&a->files[a->count++];snprintf(e->name,sizeof(e->name),"%s",name);e->size=size;snprintf(e->sha256,sizeof(e->sha256),"%s",hash);
     }
     int ok=!ferror(f);
     if(fclose(f)!=0)ok=0;
     if(!ok||a->count==0){msg(detail,cap,"Empty or unreadable manifest.");return -1;}
+    int flash_a=0,flash_b=0;
+    for(int i=0;i<a->count;i++){
+        flash_a+=strcmp(a->files[i].name,SFLASH_A)==0;
+        flash_b+=strcmp(a->files[i].name,SFLASH_B)==0;
+        if((!strcmp(a->files[i].name,SFLASH_A)||!strcmp(a->files[i].name,SFLASH_B))&&a->files[i].size!=SFLASH_SIZE){msg(detail,cap,"Unexpected SFlash image size.");return -1;}
+    }
+    if(flash_a!=flash_b){msg(detail,cap,"Incomplete SFlash image pair.");return -1;}
     return 0;
 }
 int dpu_read(DpuArchive *a,char *detail,size_t cap){
@@ -205,7 +286,8 @@ int dpu_read(DpuArchive *a,char *detail,size_t cap){
     if(!latest[0]){msg(detail,cap,"No complete backup found.");return -1;}
     if(path(a->folder,sizeof(a->folder),root,latest)){msg(detail,cap,"Archive path too long.");return -1;}
     if(parse_archive(a,detail,cap))return -1;
-    msg(detail,cap,"Latest archive: %s | %d file%s.",latest,a->count,a->count==1?"":"s");return 0;
+    int sflash=0;for(int i=0;i<a->count;i++)sflash+=strcmp(a->files[i].name,SFLASH_A)==0;
+    msg(detail,cap,"Latest archive: %s | %d files | SFlash: %s.",latest,a->count,sflash?"two copies":"absent");return 0;
 }
 int dpu_verify(DpuArchive *a,char *detail,size_t cap){
     if(dpu_read(a,detail,cap))return -1;
@@ -215,7 +297,13 @@ int dpu_verify(DpuArchive *a,char *detail,size_t cap){
             msg(detail,cap,"Integrity check failed: %s",a->files[i].name);return -1;
         }
     }
-    msg(detail,cap,"All %d archived files match their SHA-256 hashes. Pairing status is not tested.",a->count);return 0;
+    const char *first=NULL,*second=NULL;
+    for(int i=0;i<a->count;i++){
+        if(!strcmp(a->files[i].name,SFLASH_A))first=a->files[i].sha256;
+        if(!strcmp(a->files[i].name,SFLASH_B))second=a->files[i].sha256;
+    }
+    if(first&&(!second||strcmp(first,second)!=0)){msg(detail,cap,"SFlash copies differ.");return -1;}
+    msg(detail,cap,"Verified %d files%s. Pairing status is not tested.",a->count,first?", including two matching SFlash reads":"");return 0;
 }
 int dpu_restore(DpuArchive *a,char *detail,size_t cap){
     if(dpu_verify(a,detail,cap))return -1;
@@ -240,5 +328,5 @@ int dpu_restore(DpuArchive *a,char *detail,size_t cap){
         if(copy_file(src,tmp,&size,hash)||size!=a->files[i].size||strcmp(hash,a->files[i].sha256)||rename(tmp,dst)!=0){unlink(tmp);msg(detail,cap,"Restore stopped after %d file%s. Snapshot: %s",changed,changed==1?"":"s",safety);return -1;}
         changed++;
     }
-    msg(detail,cap,"Restored %d sysreg file%s. Snapshot saved. Re-pairing is unverified.",changed,changed==1?"":"s");return 0;
+    msg(detail,cap,"Restored %d sysreg file%s; snapshot saved. SFlash was not written. Re-pairing unverified.",changed,changed==1?"":"s");return 0;
 }
