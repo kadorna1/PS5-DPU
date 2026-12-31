@@ -2,3 +2,4 @@ build/
 PS5-DPU-host
 PS5-DPU-web-host
 *.o
+diagnostics/

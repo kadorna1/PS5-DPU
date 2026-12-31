@@ -58,7 +58,7 @@ void dpu_discover(DpuDevice devices[DPU_DEVICE_COUNT]){
     if(count>0&&fs){
         for(int i=0;i<DPU_DEVICE_COUNT;i++)for(int j=0;j<count;j++)
             if(strcmp(devices[i].mount,fs[j].f_mntonname)==0)devices[i].mounted=1;
-        free(fs);
+        /* getmntinfo owns this cached buffer; callers must not free it. */
     }
     /* A restricted loader can hide individual mounts; probe any missing one. */
     for(int i=0;i<DPU_DEVICE_COUNT;i++){

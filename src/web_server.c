@@ -168,7 +168,9 @@ int main(void){
 #ifdef __PROSPERO__
     sceUserServiceInitialize(NULL);
     int installed=dpu_install_title();
-    dpu_notify(installed==0?"PS5-DPU ready. Open its Media tile.":"PS5-DPU server ready; Media tile install failed.");
+    dpu_notify(installed==0?"PS5-DPU ready. Open its Media tile.":
+        installed==1?"PS5-DPU title staged; ShadowMountPlus will register it.":
+        "PS5-DPU server ready; Media tile install failed.");
     if(sceSystemServiceLaunchWebBrowser("http://127.0.0.1:8149/",NULL)!=0)dpu_notify("PS5-DPU: open the Media tile to view the GUI.");
 #else
     fprintf(stderr,"PS5-DPU web GUI: http://127.0.0.1:%d/\n",DPU_WEB_PORT);

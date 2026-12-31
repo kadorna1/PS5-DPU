@@ -10,6 +10,7 @@
 
 #define TITLE_ID "DPDU00001"
 #define TITLE_DIR "/user/app/" TITLE_ID
+#define STAGE_DIR "/data/homebrew/" TITLE_ID
 
 __asm__(".section .rodata\n.global dpu_param\n.global dpu_param_end\n"
         "dpu_param:\n.incbin \"assets/title-param.json\"\ndpu_param_end:\n"
@@ -41,10 +42,47 @@ static int write_asset(const char *path,const uint8_t *data,size_t size){
     int result=fsync(fd);if(result!=0&&(errno==EINVAL||errno==ENOTSUP))result=0;
     if(close(fd)!=0)result=-1;return result;
 }
+static void record_install(const char *stage,int code){
+    char line[160];
+    int n=snprintf(line,sizeof(line),"PS5-DPU title install: %s rc=0x%08x\n",stage,(unsigned)code);
+    if(n>0&&(size_t)n<sizeof(line))
+        write_asset("/data/ps5-dpu-title-install-status.txt",(const uint8_t *)line,(size_t)n);
+    fprintf(stderr,"%s",line);
+}
 static int owned_title(const char *param_path){
-    FILE *f=fopen(param_path,"rb");if(!f)return 1;
+    FILE *f=fopen(param_path,"rb");if(!f)return errno==ENOENT;
     char buf[4096];size_t n=fread(buf,1,sizeof(buf)-1,f);fclose(f);buf[n]=0;
     return strstr(buf,"IV9999-DPDU00001_00-DRIVEPAIRUTIL001")!=NULL;
+}
+static int staged_title_mounted(void){
+    char link[128];
+    FILE *f=fopen(TITLE_DIR "/mount.lnk","rb");if(!f)return 0;
+    size_t n=fread(link,1,sizeof(link)-1,f);fclose(f);link[n]=0;
+    link[strcspn(link,"\r\n")]=0;
+    return strcmp(link,STAGE_DIR)==0;
+}
+/* On firmware without InstallTitleDir, ShadowMountPlus registers staged homebrew. */
+static int stage_title(size_t param_size,size_t icon_size){
+    const char *param_path=STAGE_DIR "/sce_sys/param.json";
+    const char *icon_path=STAGE_DIR "/sce_sys/icon0.png";
+    const char *eboot_path=STAGE_DIR "/eboot.bin";
+    struct stat st;
+    if(!owned_title(param_path)||
+       (stat(eboot_path,&st)==0&&st.st_size!=0)){
+        record_install("staged title ID collision",-1);return -1;
+    }
+    if((mkdir("/data/homebrew",0755)!=0&&errno!=EEXIST)||
+       (mkdir(STAGE_DIR,0755)!=0&&errno!=EEXIST)||
+       (mkdir(STAGE_DIR "/sce_sys",0755)!=0&&errno!=EEXIST)||
+       write_asset(param_path,dpu_param,param_size)!=0||
+       write_asset(icon_path,dpu_icon,icon_size)!=0||
+       (stat(eboot_path,&st)!=0&&write_asset(eboot_path,dpu_param,0)!=0)){
+        record_install("stage title files",errno);return -1;
+    }
+    if(staged_title_mounted()){
+        record_install("registered by ShadowMountPlus",0);return 0;
+    }
+    record_install("staged for ShadowMountPlus",1);return 1;
 }
 int dpu_install_title(void){
     const char *param_path=TITLE_DIR "/sce_sys/param.json";
@@ -53,26 +91,33 @@ int dpu_install_title(void){
     static const uint8_t marker[]="PS5-DPU Media title\n";
     size_t param_size=(size_t)(dpu_param_end-dpu_param),icon_size=(size_t)(dpu_icon_end-dpu_icon);
     if(same_file(param_path,dpu_param,param_size)&&same_file(icon_path,dpu_icon,icon_size)&&
-       same_file(marker_path,marker,sizeof(marker)-1))return 0;
-    if(!owned_title(param_path)){fprintf(stderr,"PS5-DPU: title ID collision\n");return -1;}
-    int rc=sceAppInstUtilInitialize();if(rc){fprintf(stderr,"PS5-DPU: AppInstUtil init 0x%x\n",rc);return -1;}
-    if((mkdir(TITLE_DIR,0755)!=0&&errno!=EEXIST)||
-       (mkdir(TITLE_DIR "/sce_sys",0755)!=0&&errno!=EEXIST)||
-       write_asset(param_path,dpu_param,param_size)!=0||
-       write_asset(icon_path,dpu_icon,icon_size)!=0){
-        fprintf(stderr,"PS5-DPU: Media title files: %s\n",strerror(errno));
-        sceAppInstUtilTerminate();return -1;
+       same_file(marker_path,marker,sizeof(marker)-1)){record_install("already registered",0);return 0;}
+    if(!owned_title(param_path)){record_install("title ID collision",-1);return -1;}
+    if(same_file(STAGE_DIR "/sce_sys/param.json",dpu_param,param_size)&&
+       same_file(STAGE_DIR "/sce_sys/icon0.png",dpu_icon,icon_size)&&
+       staged_title_mounted()){
+        record_install("registered by ShadowMountPlus",0);return 0;
     }
+    int rc=sceAppInstUtilInitialize();
+    if(rc){record_install("initialize",rc);return stage_title(param_size,icon_size);}
     uint32_t handle=0;
     typedef int (*InstallTitleDir)(const char *,const char *,void *);
     InstallTitleDir install=NULL;
     if(kernel_dynlib_handle(-1,"libSceAppInstUtil.sprx",&handle)==0)
         install=(InstallTitleDir)kernel_dynlib_resolve(-1,handle,"Wudg3Xe3heE");
-    if(!install){fprintf(stderr,"PS5-DPU: title registration API unavailable\n");sceAppInstUtilTerminate();return -1;}
+    if(!install){record_install("resolve InstallTitleDir",-1);sceAppInstUtilTerminate();return stage_title(param_size,icon_size);}
+    if((mkdir(TITLE_DIR,0755)!=0&&errno!=EEXIST)||
+       (mkdir(TITLE_DIR "/sce_sys",0755)!=0&&errno!=EEXIST)||
+       write_asset(param_path,dpu_param,param_size)!=0||
+       write_asset(icon_path,dpu_icon,icon_size)!=0){
+        int error=errno;record_install("write title files",error);
+        sceAppInstUtilTerminate();return -1;
+    }
     rc=install(TITLE_ID,"/user/app/",NULL);
     sceAppInstUtilTerminate();
-    if(rc){fprintf(stderr,"PS5-DPU: title registration 0x%x\n",rc);return -1;}
+    if(rc){record_install("InstallTitleDir",rc);return stage_title(param_size,icon_size);}
     if(write_asset(marker_path,marker,sizeof(marker)-1)!=0)
         fprintf(stderr,"PS5-DPU: could not record title registration\n");
+    record_install("registered",0);
     return 0;
 }
