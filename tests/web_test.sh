@@ -25,7 +25,8 @@ done
 test -s "$fixture/state.json"
 token="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["token"])' "$fixture/state.json")"
 test "${#token}" -eq 32
-curl -fsS "$url/" | rg -q 'DRIVE PAIRING UTILITIES'
+curl -fsS "$url/" > "$fixture/page.html"
+grep -q 'DRIVE PAIRING UTILITIES' "$fixture/page.html"
 code="$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$url/api/run/0/10" -H "X-DPU-Token: $token")"
 test "$code" = 409
 code="$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$url/api/arm/0/10")"
