@@ -1,0 +1,167 @@
+# Adapted from kadorna1/etaHEN-NG/.github/workflows/build-release.yml.
+name: PS5-DPU build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SDK_SHA256: 2993a69e52fea04a32bf1753318fc60b3f918ab635bdf946870e7d1849557bb2
+  SDK_CRT_REVISION: ca939c8d983adfce23df9d58d803695452424e3b
+  SDL_REVISION: ee4c47dc0d617b3bc8f35108f9956baf228a1322
+  LLVM_CONFIG: llvm-config-18
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out PS5-DPU
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check out pinned PS5 SDL2
+        uses: actions/checkout@v4
+        with:
+          repository: ps5-payload-dev/SDL
+          ref: ${{ env.SDL_REVISION }}
+          path: deps/SDL
+          persist-credentials: false
+
+      - name: Check out SDK source with 14.xx CRT profiles
+        uses: actions/checkout@v4
+        with:
+          repository: ps5-payload-dev/sdk
+          ref: ${{ env.SDK_CRT_REVISION }}
+          path: deps/sdk-source
+          persist-credentials: false
+
+      - name: Check host tools
+        run: |
+          for tool in gcc make cmake clang-18 ld.lld-18 llvm-config-18 python3 unzip curl readelf; do
+            command -v "$tool" >/dev/null
+          done
+          if test -f /etc/apt/sources.list.d/ubuntu.sources; then
+            sudo apt-get update -qq \
+              -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources \
+              -o Dir::Etc::sourceparts=-
+          else
+            sudo apt-get update -qq
+          fi
+          sudo apt-get install -y -qq libsdl2-dev
+
+      - name: Restore pinned SDK cache
+        id: sdk_cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ${{ runner.temp }}/ps5-payload-sdk
+            ${{ runner.temp }}/ps5-payload-sdk.zip
+            ${{ runner.temp }}/ps5-payload-sdk-manifest.sha256
+          key: ps5-dpu-sdk-v0.50-${{ env.SDK_SHA256 }}-crt-${{ env.SDK_CRT_REVISION }}-v1
+
+      - name: Verify or install pinned SDK v0.50
+        env:
+          SDK_URL: https://github.com/ps5-payload-dev/sdk/releases/download/v0.50/ps5-payload-sdk.zip?cachebust=${{ github.run_id }}
+        run: |
+          sdk="$RUNNER_TEMP/ps5-payload-sdk"
+          zip="$RUNNER_TEMP/ps5-payload-sdk.zip"
+          manifest="$RUNNER_TEMP/ps5-payload-sdk-manifest.sha256"
+          echo "PS5_PAYLOAD_SDK=$sdk" >> "$GITHUB_ENV"
+          if [[ '${{ steps.sdk_cache.outputs.cache-hit }}' == 'true' ]] && \
+             printf '%s  %s\n' "$SDK_SHA256" "$zip" | sha256sum --check --status && \
+             test -x "$sdk/bin/prospero-clang" && \
+             test -s "$sdk/target/lib/crt1.o" && \
+             (cd "$sdk" && sha256sum --check --status "$manifest"); then
+            echo 'Pinned SDK cache verified.'
+          else
+            rm -rf "$sdk" "$zip" "$manifest"
+            curl --fail --location --retry 3 "$SDK_URL" -o "$zip"
+            printf '%s  %s\n' "$SDK_SHA256" "$zip" | sha256sum --check
+            unzip -q "$zip" -d "$RUNNER_TEMP"
+            test -x "$sdk/bin/prospero-clang"
+            test "$(git -C deps/sdk-source rev-parse HEAD)" = "$SDK_CRT_REVISION"
+            make -C deps/sdk-source/crt -j"$(nproc)" install \
+              DESTDIR="$sdk" LLVM_CONFIG=llvm-config-18
+            (cd "$sdk" && sha256sum bin/prospero-clang target/lib/crt1.o > "$manifest")
+          fi
+
+      - name: Build host preview and run archive checks
+        run: |
+          make host
+          tests/run_core_tests.sh
+
+      - name: Build PS5 ELF
+        env:
+          PS5_SDL_SOURCE: ${{ github.workspace }}/deps/SDL
+          PS5_SDL_BUILD: ${{ runner.temp }}/ps5-sdl-build
+          BUILD_JOBS: 4
+        run: |
+          test "$(git -C "$PS5_SDL_SOURCE" rev-parse HEAD)" = "$SDL_REVISION"
+          make ps5
+          test -s PS5-DPU.elf
+          readelf -h PS5-DPU.elf | grep -q 'ELF64'
+          readelf -h PS5-DPU.elf | grep -q 'Advanced Micro Devices X86-64'
+
+      - name: Package ELF and build information
+        run: |
+          mkdir -p dist
+          cp PS5-DPU.elf README.md LICENSE assets/DEJAVU-LICENSE.txt dist/
+          cat > dist/BUILD-INFO.txt <<EOF
+          PS5-DPU
+          Build ref: $GITHUB_REF_NAME
+          Source commit: $GITHUB_SHA
+          PS5 Payload SDK: v0.50 with CRT from $SDK_CRT_REVISION
+          PS5 SDL2 revision: $SDL_REVISION
+          Hardware validation: not performed by GitHub Actions
+          EOF
+          (cd dist && sha256sum PS5-DPU.elf README.md LICENSE DEJAVU-LICENSE.txt BUILD-INFO.txt > SHA256SUMS)
+
+      - name: Save build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PS5-DPU-PS5-ELF
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Check out release target
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: PS5-DPU-PS5-ELF
+          path: dist
+
+      - name: Verify release artifact
+        run: cd dist && sha256sum --check SHA256SUMS
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            dist/PS5-DPU.elf dist/SHA256SUMS dist/BUILD-INFO.txt \
+            dist/README.md dist/LICENSE dist/DEJAVU-LICENSE.txt \
+            --target "$GITHUB_SHA" \
+            --title "PS5-DPU ${GITHUB_REF_NAME#v}" \
+            --notes "PS5-DPU native PS5 payload. See README for supported operations and restore limits."
