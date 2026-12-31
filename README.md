@@ -1,6 +1,6 @@
 # PS5-DPU
 
-**Drive Pairing Utilities** is a native PS5 SDL2 payload with five large actions: **Backup, Read, Verify, Restore, Quit**. It has original procedural icon art, a dim drive/arrows/console illustration, an on-screen verbose toggle, and a storage selector.
+**Drive Pairing Utilities** is a PS5 payload that serves its GUI in the console's built-in browser. On load it attempts to install a **PS5-DPU** title in the **Media** section and opens the browser to `http://127.0.0.1:8149/`. The GUI has five large actions: **Backup, Read, Verify, Restore, Quit**, original disc/drive art, a dim drive/arrows/console illustration, a verbose toggle, and a storage selector. The former SDL2 screen remains available as a desktop preview only.
 
 ## What the actions do
 
@@ -14,31 +14,34 @@
 
 Storage is detected using the PS5 SDK's `getmntinfo` syscall wrapper, with `statfs` as a probe fallback. The selector supports `/mnt/usb0` through `/mnt/usb7`, `/mnt/ext0`, `/mnt/ext1`, and `/data`. **DATA is internal storage and can be lost during a system reset.** An external device is preferable for preservation. Some EXT volumes may not allow writing; the app reports file errors in that case.
 
-Every action, including Quit, first asks **“Are you sure you want to [ACTION]?”** Press the same action again within ten seconds to run it. Moving to another action or storage cancels the pending confirmation.
+Every action, including Quit, first asks **“Are you sure you want to [ACTION]?”** Press the same action again within ten seconds to run it. The server also enforces this confirmation. Moving to another action or storage cancels the pending confirmation.
 
 The firmware label first queries the read-only firmware value used by [kstuff-ng](https://github.com/EchoStretch/kstuff-ng) and matches it to an exact registered, non-sentinel table key from commit `ec89c953ade28a85d233cefd8c8fa1c5100fbd95`. Kstuff-ng itself reads the firmware value before selecting an offset table. When the query or table match fails, the SDK's `kernel_get_fw_version` is used. PS5-DPU does not apply or patch kstuff offsets. The generated version index is in `src/kstuff_firmwares.h`; `tools/generate_kstuff_table.py` can refresh it from a local kstuff-ng checkout.
 
 ## Controls
 
-- **Left / Right:** choose one of the five actions
+- **D-pad Left / Right:** choose one of the five actions
 - **Cross:** run the selected action
-- **Circle:** quit
+- **Circle:** choose Quit
 - **L1 / R1:** cycle mounted storage
 - **Triangle:** toggle verbose details
 
-Mouse and keyboard work in the desktop preview: click cards or storage tabs, use Left/Right and Enter, Page Up/Page Down for storage, V for verbose, Esc to quit.
+These browser controls use the Gamepad API when available. The console browser's pointer can also click any card or storage tab. Keyboard controls are Left/Right and Enter, Page Up/Page Down for storage, and V for verbose. The desktop SDL2 preview still supports its original controls.
 
 ## Build
 
-The PS5 build needs [ps5-payload-sdk](https://github.com/ps5-payload-dev/sdk), CMake, Git, and LLVM. `make ps5` downloads the pinned [PS5 SDL2 fork](https://github.com/ps5-payload-dev/SDL) on the first build and produces `PS5-DPU.elf`. Set `PS5_PAYLOAD_SDK` if the SDK is not at `/opt/ps5-payload-sdk`. A prebuilt SDL2 tree can be supplied with `PS5_SDL_BUILD`.
+The PS5 build needs [ps5-payload-sdk](https://github.com/ps5-payload-dev/sdk) and LLVM. `make ps5` builds `PS5-DPU.elf` with the web GUI and Media title assets embedded. Set `PS5_PAYLOAD_SDK` if the SDK is not at `/opt/ps5-payload-sdk`.
 
 ```sh
 make ps5
 ```
 
-For a desktop preview with SDL2 installed:
+For the browser GUI on a computer, run `make web-host` and open `http://127.0.0.1:8149/`. This host build still needs local file access for real actions. For the older SDL2 desktop preview:
 
 ```sh
+make web-host
+./PS5-DPU-web-host
+
 make host
 ./PS5-DPU-host
 ```
@@ -48,6 +51,8 @@ The ELF is intended for a console with a compatible homebrew payload loader and 
 ```sh
 /opt/ps5-payload-sdk/bin/prospero-deploy -h PS5_IP -p 9021 PS5-DPU.elf
 ```
+
+Once loaded, wait for the PS5-DPU notification and browser window. If the browser does not open, select **PS5-DPU Drive Pairing Utilities** in the **Media** section. The title registration persists, but the local server does **not** start automatically after a reboot: load the payload again before opening the tile. The server binds only to `127.0.0.1`; a per-run token and server-side double confirmation protect its action endpoints. Quit stops the server but leaves the title installed. The Media tile uses the `deeplinkUri` mechanism documented by [PS5 Browser Search](https://github.com/kvnhrt/ps5-browser-app); browser launching uses the [PS5 Payload SDK browser sample](https://github.com/ps5-payload-dev/sdk/tree/master/samples/browser). The tile icon and web GUI are original PS5-DPU assets.
 
 GitHub Actions compiles on pushes to `main`, pull requests, and manual runs. It uploads the ELF and checksums as a build artifact. Tags beginning with `v` publish a GitHub release after the build succeeds. The workflow follows the pinned SDK and artifact pattern from [etaHEN-NG](https://github.com/kadorna1/etaHEN-NG/blob/main/.github/workflows/build-release.yml).
 
@@ -61,6 +66,6 @@ Only `sysreg.*` files are restored. SHA-256 hashes detect accidental changes to 
 
 ## Check
 
-`tests/run_core_tests.sh` exercises backup, two independent 2 MiB SFlash reads, saved-copy verification, tamper detection, SFlash-unavailable fallback, and file restore against disposable local fixtures. The UI preview is at [assets/preview.png](assets/preview.png). The original vector art sources are [assets/background.svg](assets/background.svg) and [assets/action-icons.svg](assets/action-icons.svg); the payload draws matching shapes directly through SDL2.
+`tests/run_core_tests.sh` exercises backup, two independent 2 MiB SFlash reads, saved-copy verification, tamper detection, SFlash-unavailable fallback, and file restore against disposable local fixtures. `tests/web_test.sh` checks browser routes, token enforcement, action confirmation, storage selection, backup, and verify on a host fixture. The browser GUI is [web/index.html](web/index.html). The original title icon is [assets/title-icon.png](assets/title-icon.png), generated by [tools/generate_title_icon.py](tools/generate_title_icon.py). The older SDL2 preview is at [assets/preview.png](assets/preview.png). **Media title installation and browser launch still need testing on a PS5.**
 
 The generated bitmap text atlas uses DejaVu Sans Mono glyphs; its license is included at [assets/DEJAVU-LICENSE.txt](assets/DEJAVU-LICENSE.txt).
