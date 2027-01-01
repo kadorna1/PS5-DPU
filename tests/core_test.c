@@ -65,9 +65,10 @@ int main(void){
     assert(unlink(DPU_SFLASH_DEVICE)==0);
     assert(dpu_backup(&archive,detail,sizeof(detail))==0&&archive.count==2);
     assert(dpu_verify(&archive,detail,sizeof(detail))==0);
+    assert(strstr(detail,"SFlash is absent")!=NULL);
     write_text(DPU_SFLASH_DEVICE,"short device");
     assert(dpu_backup(&archive,detail,sizeof(detail))==0&&archive.count==2);
-    assert(strstr(detail,"read failed; skipped")!=NULL);
+    assert(strstr(detail,"SFlash read failed; no flash image was saved")!=NULL);
     assert(dpu_verify(&archive,detail,sizeof(detail))==0);
     puts("core archive, SFlash capture/verification, and file restore: OK");
     return 0;

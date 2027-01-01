@@ -11,6 +11,7 @@
 #include <sys/stat.h>
 #ifdef __PROSPERO__
 #include <sys/mount.h>
+#include <ps5/kernel.h>
 #endif
 #include <time.h>
 #include <unistd.h>
@@ -128,13 +129,35 @@ static int add_copy(DpuArchive *a,const char *source,const char *name,char *deta
     if(copy_file(source,dest,&e->size,e->sha256)!=0){msg(detail,cap,"Could not copy %s: %s",name,strerror(errno));return -1;}
     snprintf(e->name,sizeof(e->name),"%s",name); a->count++;return 0;
 }
+/* The PS5 loader cannot open SFlash with its default auth ID. Temporarily
+ * use the read access ID observed in MODI's engine, then restore it before
+ * reading any bytes. Never request write access to the device. */
+static int sflash_open_readonly(int flags){
+    int fd=open(DPU_SFLASH_DEVICE,flags);
+#ifdef __PROSPERO__
+    if(fd>=0)return fd;
+    int first_errno=errno;
+    if(first_errno!=EACCES&&first_errno!=EPERM)return -1;
+    uint64_t original=kernel_get_ucred_authid(-1);
+    if(!original){errno=first_errno;return -1;}
+    if(kernel_set_ucred_authid(-1,0x4801000000000013ULL)!=0){errno=first_errno;return -1;}
+    fd=open(DPU_SFLASH_DEVICE,flags);
+    int open_errno=errno;
+    int restored=kernel_set_ucred_authid(-1,original);
+    if(restored!=0||kernel_get_ucred_authid(-1)!=original){
+        if(fd>=0)close(fd);errno=EPERM;return -1;
+    }
+    if(fd<0)errno=open_errno;
+#endif
+    return fd;
+}
 /* Each pass opens the device afresh. Never request write access to SFlash. */
 static int sflash_read_copy(const char *dest,uint64_t *size,char hash[65]){
     int flags=O_RDONLY;
 #ifdef O_NOFOLLOW
     flags|=O_NOFOLLOW;
 #endif
-    int fd=open(DPU_SFLASH_DEVICE,flags);if(fd<0)return -1;
+    int fd=sflash_open_readonly(flags);if(fd<0)return -1;
     struct stat st;
     if(fstat(fd,&st)!=0){close(fd);return -1;}
 #ifdef __PROSPERO__
@@ -153,9 +176,9 @@ static int sflash_read_copy(const char *dest,uint64_t *size,char hash[65]){
         dpu_sha256_update(&sha,buf,(size_t)n);total+=(uint64_t)n;
     }
     if(ok){
-        uint8_t extra;
+        uint8_t extra[8192];
         ssize_t n;
-        do { n=read(fd,&extra,1); } while(n<0&&errno==EINTR);
+        do { n=read(fd,extra,sizeof(extra)); } while(n<0&&errno==EINTR);
         if(n!=0)ok=0; /* Reject a truncated capture of a larger device. */
     }
     if(fflush(out)!=0)ok=0;
@@ -230,7 +253,7 @@ int dpu_backup(DpuArchive *a,char *detail,size_t cap){
         if(path(source,sizeof(source),DPU_DATA_DIR,optional[i]))continue;
         if(regular_file(source)&&add_copy(a,source,optional[i],detail,cap))return -1;
     }
-    int sflash=0,failed=0;int fd=open(DPU_SFLASH_DEVICE,O_RDONLY);
+    int sflash=0,failed=0,flash_errno=0;int fd=sflash_open_readonly(O_RDONLY);
     if(fd>=0){
         close(fd);int before=a->count;
         if(add_sflash_copies(a,detail,cap)==0)sflash=1;
@@ -239,9 +262,15 @@ int dpu_backup(DpuArchive *a,char *detail,size_t cap){
             if(!path(first,sizeof(first),a->folder,SFLASH_A))unlink(first);
             if(!path(second,sizeof(second),a->folder,SFLASH_B))unlink(second);
         }
-    }
+    }else flash_errno=errno;
     if(write_manifest(a,detail,cap))return -1;
-    msg(detail,cap,"Saved %d files to %s. SFlash: %s. Keep archive private.",a->count,mount_for(selected_storage),sflash?"two verified reads":failed?"read failed; skipped":"unavailable; skipped");return 0;
+    if(sflash)
+        msg(detail,cap,"Saved %d files to %s, including two verified SFlash reads. Keep archive private.",a->count,mount_for(selected_storage));
+    else if(failed)
+        msg(detail,cap,"Saved %d file artifacts to %s. File-only backup. SFlash read failed; no flash image was saved.",a->count,mount_for(selected_storage));
+    else
+        msg(detail,cap,"Saved %d file artifacts to %s. File-only backup. SFlash open failed (%d: %s); no flash image was saved.",a->count,mount_for(selected_storage),flash_errno,strerror(flash_errno));
+    return 0;
 }
 static int parse_archive(DpuArchive *a,char *detail,size_t cap){
     char manifest[384];if(path(manifest,sizeof(manifest),a->folder,"manifest.txt"))return -1;
@@ -303,7 +332,9 @@ int dpu_verify(DpuArchive *a,char *detail,size_t cap){
         if(!strcmp(a->files[i].name,SFLASH_B))second=a->files[i].sha256;
     }
     if(first&&(!second||strcmp(first,second)!=0)){msg(detail,cap,"SFlash copies differ.");return -1;}
-    msg(detail,cap,"Verified %d files%s. Pairing status is not tested.",a->count,first?", including two matching SFlash reads":"");return 0;
+    if(first)msg(detail,cap,"Verified %d files, including two matching SFlash reads. Pairing status is not tested.",a->count);
+    else msg(detail,cap,"Verified %d file artifacts. SFlash is absent; flash was not verified.",a->count);
+    return 0;
 }
 int dpu_restore(DpuArchive *a,char *detail,size_t cap){
     if(dpu_verify(a,detail,cap))return -1;
